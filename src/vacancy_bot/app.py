@@ -13,6 +13,8 @@ from vacancy_bot.bot.handlers import build_router
 from vacancy_bot.bot.messages import format_quiet_summary
 from vacancy_bot.bot.notifier import send_unnotified
 from vacancy_bot.config import AppConfig, load_config
+from vacancy_bot.control import CollectionControl
+from vacancy_bot.db import repo
 from vacancy_bot.db.session import make_sessionmaker
 from vacancy_bot.health import health_alert
 from vacancy_bot.pipeline import RunResult, format_error, run_source
@@ -40,14 +42,23 @@ async def run_cycle(
     cfg: AppConfig,
     owner_id: int,
     now: Callable[[], datetime],
-) -> None:
+) -> list[RunResult]:
+    results: list[RunResult] = []
     for src in sources:
+        started = now()
         try:
             result = await run_source(sm, src, cfg, now)
         except Exception as exc:
             log.exception("source %s crashed", src.name)
             error = format_error(exc)
             result = RunResult(src.name, ok=False, fetched=0, error=error, quiet_count=None)
+            try:
+                async with sm() as s:
+                    await repo.record_run(s, src.name, started, now(), False, error, 0)
+                    await s.commit()
+            except Exception:
+                log.exception("recording crashed source %s failed", src.name)
+        results.append(result)
         try:
             if result.quiet_count is not None:
                 await _notify(bot, owner_id, format_quiet_summary(src.name, result.quiet_count))
@@ -65,6 +76,7 @@ async def run_cycle(
         await send_unnotified(bot, sm, owner_id, now)
     except Exception:
         log.exception("sending vacancies failed")
+    return results
 
 
 def _utcnow() -> datetime:
@@ -80,22 +92,35 @@ async def main() -> None:
     sm = make_sessionmaker(settings.database_url)
     bot = Bot(settings.bot_token, default=DefaultBotProperties(parse_mode="HTML"))
     dp = Dispatcher()
-    dp.include_router(build_router(sm, settings.owner_id))
 
     async with httpx.AsyncClient(timeout=30.0) as http, make_ru_ca_client() as ru_ca_http:
         sources = build_sources(cfg, http, settings, ru_ca_http)
         log.info("sources: %s", [s.name for s in sources])
         scheduler = AsyncIOScheduler()
-        scheduler.add_job(
-            run_cycle,
+        job = None
+
+        async def collect(selected: list[Source]) -> list[RunResult]:
+            return await run_cycle(bot, sm, selected, cfg, settings.owner_id, _utcnow)
+
+        names = {source.name for source in sources}
+        control = CollectionControl(
+            sm, sources, collect,
+            next_run=lambda: getattr(job, "next_run_time", None),
+            inactive=tuple(
+                name for name in cfg.sources if name not in names
+                and (name != "telegram" or not any(n.startswith("tg_") for n in names))
+            ),
+        )
+        job = scheduler.add_job(
+            control.run_scheduled,
             "interval",
             hours=cfg.schedule_every_hours,
-            args=[bot, sm, sources, cfg, settings.owner_id, _utcnow],
             max_instances=1,
             coalesce=True,
             misfire_grace_time=None,  # a late run (e.g. after sleep) still runs, once
             next_run_time=_utcnow(),
         )
+        dp.include_router(build_router(sm, settings.owner_id, control))
         scheduler.start()
         try:
             await dp.start_polling(bot)

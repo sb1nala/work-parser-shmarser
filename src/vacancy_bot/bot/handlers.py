@@ -1,8 +1,10 @@
+import logging
 from collections.abc import Awaitable, Callable
+from html import escape
 from typing import Any
 
 from aiogram import BaseMiddleware, F, Router
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, Message
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -12,10 +14,12 @@ from vacancy_bot.bot.messages import (
     parse_status_callback,
     status_keyboard,
 )
+from vacancy_bot.control import CollectionControl
 from vacancy_bot.db import repo
 from vacancy_bot.domain import VacancyStatus
 
 PAGE_SIZE = 10
+log = logging.getLogger(__name__)
 KINDS = {
     "backlog": VacancyStatus.NEW,
     "interesting": VacancyStatus.INTERESTING,
@@ -23,7 +27,8 @@ KINDS = {
 }
 HELP = (
     "Бот собирает вакансии аналитика/ML-стажёра.\n"
-    "/backlog — новые, /interesting — интересные, /applied — отклики."
+    "/backlog — новые, /interesting — интересные, /applied — отклики.\n"
+    "/health — состояние источников, /run hh — проверить hh сейчас."
 )
 
 
@@ -99,7 +104,72 @@ async def handle_page(cb: CallbackQuery, sm: async_sessionmaker) -> None:
         )
 
 
-def build_router(sm: async_sessionmaker, owner_id: int) -> Router:
+async def handle_health(message: Message, control: CollectionControl | None) -> None:
+    if control is None:
+        await message.answer("Управление сбором сейчас недоступно.")
+        return
+    try:
+        pages = await control.health_messages()
+    except Exception:
+        log.exception("reading collection health failed")
+        await message.answer("Не удалось прочитать состояние источников. Попробуйте позже.")
+        return
+    for text in pages:
+        await message.answer(text, parse_mode="HTML")
+
+
+async def handle_run(
+    message: Message, control: CollectionControl | None, args: str | None,
+) -> None:
+    if control is None:
+        await message.answer("Управление сбором сейчас недоступно.")
+        return
+    names = (args or "").split()
+    if len(names) != 1:
+        await message.answer("Укажите один источник: /run hh")
+        return
+    requested = names[0]
+    name = requested if requested in control.source_names else next(
+        (registered for registered in control.source_names
+         if registered.casefold() == requested.casefold()), None,
+    )
+    if name is None:
+        await message.answer("Источник не подключён. Доступны: " + ", ".join(control.source_names), parse_mode=None)
+        return
+
+    async def acknowledge() -> None:
+        await message.answer(f"Запускаю {escape(name[:80])}…", parse_mode="HTML")
+
+    try:
+        result = await control.run_manual(name, acknowledge)
+    except Exception:
+        log.exception("manual collection failed")
+        await message.answer("Сбор не удалось завершить. Подробности — /health.")
+        return
+    if result is None:
+        await message.answer("Сбор уже идёт. Дождитесь окончания; состояние — /health.")
+        return
+    label = escape(name[:80])
+    if not result.ok:
+        await message.answer(
+            f"{label}: сбор не удался: {escape((result.error or 'неизвестная ошибка')[:200])}",
+            parse_mode="HTML",
+        )
+        return
+    try:
+        pending: int | str = await control.pending_count()
+    except Exception:
+        log.exception("reading pending notification count failed")
+        pending = "не удалось прочитать"
+    await message.answer(
+        f"{label}: сбор завершён, получено {result.fetched} объявлений.\nОчередь отправки: {pending}",
+        parse_mode="HTML",
+    )
+
+
+def build_router(
+    sm: async_sessionmaker, owner_id: int, control: CollectionControl | None = None,
+) -> Router:
     router = Router(name="vacancy_bot")
     mw = OwnerMiddleware(owner_id)
     router.message.outer_middleware(mw)
@@ -108,6 +178,14 @@ def build_router(sm: async_sessionmaker, owner_id: int) -> Router:
     @router.message(Command("start"))
     async def _start(message: Message) -> None:
         await handle_start(message, sm)
+
+    @router.message(Command("health"))
+    async def _health(message: Message) -> None:
+        await handle_health(message, control)
+
+    @router.message(Command("run"))
+    async def _run(message: Message, command: CommandObject) -> None:
+        await handle_run(message, control, command.args)
 
     for kind in KINDS:
 
