@@ -29,9 +29,13 @@ async def send_unnotified(
     owner_id: int,
     now: Callable[[], datetime],
     delay: float = 1.0,
+    *,
+    source: str | None = None,
+    raise_on_error: bool = False,
 ) -> int:
+    """Send the selected queue; opt-in propagation lets a cycle pause delivery on error."""
     async with sm() as s:
-        items = [(v.id, format_vacancy(v)) for v in await repo.unnotified(s)]
+        items = [(v.id, format_vacancy(v)) for v in await repo.unnotified(s, source=source)]
     sent = 0
     for vacancy_id, text in items:
         try:
@@ -41,6 +45,8 @@ async def send_unnotified(
                 await asyncio.sleep(e.retry_after)
                 await _send(bot, owner_id, text, vacancy_id)
         except Exception:
+            if raise_on_error:
+                raise
             log.exception("sending vacancy %s failed; stopping broadcast", vacancy_id)
             break
         async with sm() as s:
