@@ -1,60 +1,32 @@
-"""Avito careers source (career.avito.com).
+"""Avito careers: canonical /publications/ lists and a public publication API.
 
-Avito's careers site is a Bitrix site that renders the vacancy lists on the server: there is
-no JSON list API behind it (checked: the page scripts call none, /api/vacancies/ is a 404,
-the filter on /vacancies/ works on the client over data-attributes). The pages are public
-and were served to plain requests with no cookies, tokens, captcha or JS challenge, and the
-TLS chain is a public CA (certifi verifies it). Everything below is therefore parsed from
-server-rendered HTML with an HTML parser (bs4), by attribute presence and class names, never
-by attribute order.
+The former /vacancies/ URLs redirect to /publications/. Listings remain server-
+rendered Bitrix cards with data-vacancy-id, geo, section, format and internship
+flags. The main page's section totals cross-check full direction pages; its
+preview cards alone are incomplete. All configured directions are scanned so
+internships outside the kept analytics/ML directions are still discovered.
 
-1. Main page, https://career.avito.com/vacancies/ (GET, no parameters that matter). It shows
-   only the first 4 vacancies of each section, but every section header carries the section's
-   total (`<div class="vacancies-section__title"><h2>Аналитика данных</h2><span
-   class="vacancies-section__items-count">15</span>`). These totals are the cross-check
-   for the direction pages: a direction page that lists fewer vacancies of a section than the
-   main page reports raises instead of silently "closing" the missing ones.
-2. Direction pages, https://career.avito.com/vacancies/<direction>/ (GET). One page per
-   direction lists ALL its vacancies (no pagination; Bitrix PAGEN parameters are not used by
-   the site), so there is no cursor, offset or page limit to exhaust. The directions are the
-   radio values of the filter form on /vacancies/ (22 at the time of writing, 16 of them
-   non-empty, 126 vacancies in all; an empty direction is a normal answer). All configured
-   `directions` are listed on every fetch: the list pages are cheap (one request each) and
-   it is the only way to see the internship flag of every vacancy. A card is
-   `<div class="vacancies-section__item" data-vacancy-id=... data-vacancy-section=...
-   data-vacancy-geo="Москва, Казань" data-vacancy-team=... data-vacancy-remote=...
-   data-vacancy-intern="Да"|"Нет">` with an `<a href="/vacancies/<direction>/<url id>/"
-   class="vacancies-section__item-name">title</a>` and an optional
-   `<span class="vacancies-section__item-format">` label (Гибрид / Удалённая работа /
-   Офис или гибрид / ...). `data-vacancy-id` is the internal element id, the id in the URL
-   is the identity used here (it is what the vacancy page is served under).
-   `data-vacancy-remote` is ignored: it is "Да" for hybrid vacancies too, so it does not tell
-   remote from hybrid; the visible format label is the only statement used.
-3. Vacancy pages, https://career.avito.com/vacancies/<direction>/<url id>/ (GET): one
-   `<script type="application/ld+json">` holds a schema.org JobPosting with `datePosted`
-   (ISO 8601 with offset), `employmentType` (FULL_TIME ...), and a plain-text `description`.
-   One page is fetched per kept vacancy (a polite delay between requests). A page without a
-   JobPosting block, with broken JSON or with neither a description nor a date raises.
-   Requirements ("не менее двух лет") are free text only, so experience stays None.
+UUID detail URLs now embed the public careers.avito.ru frontend. Its published
+bootstrap reads GET /service-ats-public-api/aviwork/v1/publications/{uuid} without
+credentials. We use only that read endpoint, never response forms or auth.
+The response contains public content attributes and vacancies[].id: the old
+numeric vacancy URL identity. Preserve each linked numeric ID across migration,
+including publications combining several old openings, and deduplicate repeats.
+The new UUID URL becomes the link, not the posting identity.
 
-Which vacancies are kept: those of `keep_directions` (analytics/ML-like directions) and any
-vacancy of any listed direction with the internship flag "Да" (the "Стажировка" checkbox of
-the site; start.avito.ru/internships links "single open internships" to the same flag
-filter). At the time of writing no vacancy carried the flag (all internship programs of
-start.avito.ru were closed), so internships arrive here only when they open.
-
-Layout-change guards (raise, never degrade silently): a card missing its id, title link,
-geo or intern attribute, or with a flag other than Да/Нет; a direction page that has vacancy
-links but no cards; no vacancies on any listed direction page; no section counts on the main
-page; no format label on any card when there are at least 3 cards.
-
-`raw` keeps only an allowlist of non-personal keys; the vacancy text is never copied.
+The new API supplies updatedAt but no publication date or employment kind. Those
+stay unknown (except explicitly flagged internships); never invent datePosted
+from updatedAt. Numeric legacy cards retain their validated JobPosting HTML path.
+Malformed/failed API items, missing cards or counts and truncated direction lists
+fail the entire fetch. Redirects are not followed, even on injected clients.
+Requests are paced, including list-to-API transitions. raw is an explicit metadata
+allowlist and never includes publication descriptions or response-form payloads.
 """
-
 import asyncio
 import json
 import re
 from datetime import UTC, datetime
+from html import unescape
 
 import httpx
 from bs4 import BeautifulSoup
@@ -63,10 +35,12 @@ from bs4.element import Tag
 from vacancy_bot.domain import Employment, Posting, WorkFormat
 
 SITE_URL = "https://career.avito.com"
-LIST_URL = f"{SITE_URL}/vacancies/"
+LIST_URL = f"{SITE_URL}/publications/"
+PUBLICATION_API = "https://careers.avito.ru/service-ats-public-api/aviwork/v1/publications"
 COMPANY = "Авито"
 
-_VACANCY_HREF = re.compile(r"^/vacancies/([a-z0-9-]+)/(\d+)/$")
+_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_VACANCY_HREF = re.compile(rf"^/(?:vacancies|publications)/([a-z0-9-]+)/(\d+|{_UUID})/$", re.I)
 _EMPLOYMENT = {
     "FULL_TIME": Employment.FULL,
     "PART_TIME": Employment.PART,
@@ -124,7 +98,7 @@ def _parse_card(card: Tag) -> dict:
     title = next((t for _, t in links if t), "")
     if not title:
         raise ValueError("card title is empty")
-    direction, url_id = links[0][0].groups()
+    direction, url_id = (value.lower() for value in links[0][0].groups())
     labels = [
         _SPACES.sub(" ", e.get_text(" ", strip=True))
         for e in card.find_all(class_="vacancies-section__item-format")
@@ -132,6 +106,7 @@ def _parse_card(card: Tag) -> dict:
     return {
         "id": internal_id,
         "url_id": url_id,
+        "path": links[0][0].group(0),
         "direction": direction,
         "title": title,
         "section": str(card.get("data-vacancy-section") or "").strip(),
@@ -177,7 +152,7 @@ def _map(card: dict, page: str, require_level: bool = False) -> Posting:
     return Posting(
         source="avito",
         external_id=card["url_id"],
-        url=f"{SITE_URL}/vacancies/{card['direction']}/{card['url_id']}/",
+        url=f"{SITE_URL}{card['path']}",
         company=COMPANY,
         title=card["title"],
         cities=card["cities"],
@@ -204,6 +179,62 @@ def _map(card: dict, page: str, require_level: bool = False) -> Posting:
     )
 
 
+def _map_publication(card: dict, data: dict, require_level: bool) -> list[Posting]:
+    publication_id = data["publicationId"]
+    if not isinstance(publication_id, str) or publication_id.lower() != card["url_id"].lower():
+        raise ValueError("publicationId does not match the listed UUID")
+    if data["status"] != "published":
+        raise ValueError("listed publication is not published")
+    title = data["title"]
+    if not isinstance(title, str) or not title.strip():
+        raise ValueError("publication title is missing")
+    vacancies = data["vacancies"]
+    if not isinstance(vacancies, list) or not vacancies:
+        raise ValueError("publication has no linked legacy vacancy IDs")
+    ids = []
+    for vacancy in vacancies:
+        value = vacancy["id"]
+        if type(value) is not int or value <= 0 or value in ids:
+            raise ValueError("linked vacancy IDs must be distinct positive integers")
+        ids.append(value)
+    attrs = data["content"]["attributes"]
+    parts = []
+    for field in ("team_description", "responsibilities", "requirements", "conditions"):
+        value = attrs.get(field)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"content.attributes.{field} is not a string")
+        if value:
+            text = BeautifulSoup(value, "html.parser").get_text("\n", strip=True) if "<" in value else value
+            text = unescape(text).strip()
+            if text:
+                parts.append(text)
+    if not parts:
+        raise ValueError("publication has no description (schema changed?)")
+    formats = attrs.get("work_format")
+    if formats is not None and (
+        not isinstance(formats, list) or any(not isinstance(f, str) for f in formats)
+    ):
+        raise ValueError("content.attributes.work_format is not a list of strings")
+    label = ", ".join(formats) if formats else card["format"] or ""
+    # vacancies[].id is the old numeric URL identity. A publication may combine
+    # several legacy openings: retain each ID rather than closing the others.
+    return [Posting(
+        source="avito", external_id=str(legacy_id),
+        url=f"{LIST_URL}{card['direction']}/{publication_id.lower()}/",
+        company=COMPANY, title=title.strip(), cities=card["cities"],
+        work_formats=_formats(label),
+        employment=Employment.INTERNSHIP if card["intern"] else None,
+        experience_years_min=None, description="\n\n".join(parts), published_at=None,
+        require_level_keyword=require_level,
+        raw={
+            "id": card["id"], "url_id": card["url_id"], "legacy_vacancy_id": legacy_id,
+            "title": title.strip(), "direction": card["section"] or None,
+            "team": card["team"], "cities": list(card["cities"]), "format": label or None,
+            "intern": card["intern"], "employment_type": None, "date_posted": None,
+        },
+    ) for legacy_id in ids]
+
+
 class AvitoSource:
     name = "avito"
 
@@ -217,7 +248,7 @@ class AvitoSource:
         if self._requested:
             await asyncio.sleep(self._delay)
         self._requested = True
-        resp = await self._http.get(url)
+        resp = await self._http.get(url, follow_redirects=False)
         resp.raise_for_status()
         return resp
 
@@ -248,7 +279,7 @@ class AvitoSource:
             soup = BeautifulSoup(resp.text, "html.parser")
             cards = [_parse_card(c) for c in soup.find_all(attrs={"data-vacancy-id": True})]
             linked = {
-                m.group(2)
+                m.group(2).lower()
                 for a in soup.find_all("a", href=True)
                 if (m := _VACANCY_HREF.match(str(a["href"])))
             }
@@ -264,10 +295,20 @@ class AvitoSource:
                 f"avito: malformed direction page {slug}: {type(exc).__name__}: {str(exc)[:100]}"
             ) from exc
 
-    async def _detail(self, card: dict) -> Posting:
-        resp = await self._get(f"{LIST_URL}{card['direction']}/{card['url_id']}/")
+    async def _detail(self, card: dict) -> list[Posting]:
+        require_level = bool(self._params.get("require_level_keyword", False))
+        if not card["url_id"].isdigit():
+            resp = await self._get(f"{PUBLICATION_API}/{card['url_id'].lower()}")
+            try:
+                return _map_publication(card, resp.json(), require_level)
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                raise RuntimeError(
+                    f"avito: malformed publication {card['url_id']}: "
+                    f"{type(exc).__name__}: {str(exc)[:100]}"
+                ) from exc
+        resp = await self._get(f"{SITE_URL}{card['path']}")
         try:
-            return _map(card, resp.text, bool(self._params.get("require_level_keyword", False)))
+            return [_map(card, resp.text, require_level)]
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             raise RuntimeError(
                 f"avito: malformed vacancy {card['url_id']}: {type(exc).__name__}: {str(exc)[:100]}"
@@ -311,8 +352,14 @@ class AvitoSource:
                 f"avito: no card has a format label ({len(listed)} cards); "
                 "the page layout probably changed"
             )
-        postings = []
+        postings: dict[str, Posting] = {}
         for card in listed.values():
             if card["intern"] or card["direction"] in keep:
-                postings.append(await self._detail(card))
-        return postings
+                for posting in await self._detail(card):
+                    previous = postings.get(posting.external_id)
+                    if previous is None or (
+                        posting.employment is Employment.INTERNSHIP
+                        and previous.employment is not Employment.INTERNSHIP
+                    ):
+                        postings[posting.external_id] = posting
+        return list(postings.values())
