@@ -235,14 +235,16 @@ sources:
     portal_pages: [internship, vacancy]
   avito:
     enabled: true
-    # career.avito.com: Bitrix-сайт, JSON API нет, списки отдаются сервером в HTML (без токенов
-    # и капчи, TLS по публичному CA). /vacancies/ показывает по 4 вакансии на раздел, поэтому
-    # читаются страницы направлений /vacancies/<slug>/ (на каждой все вакансии направления, ~126
-    # вакансий в 16 непустых направлениях); счётчики разделов с главной страницы сверяются с
+    # career.avito.com: списки Bitrix отдаются сервером в HTML (без токенов и капчи,
+    # TLS по публичному CA). /publications/ показывает лишь превью разделов, поэтому
+    # читаются страницы /publications/<slug>/ (все вакансии направления, ~150
+    # в 15 непустых направлениях); счётчики разделов с главной страницы сверяются с
     # числом найденных, обрезанный список падает с ошибкой. directions: все направления сайта
-    # (значения radio-фильтра на /vacancies/), чтобы видеть флаг «Стажировка» у любой вакансии;
+    # (значения radio-фильтра на /publications/), чтобы видеть флаг «Стажировка» у любой вакансии;
     # он ловится в любом направлении. keep_directions: направления, вакансии которых берутся
-    # целиком (на каждую одна страница вакансии за датой и описанием; сейчас ~58 вакансий).
+    # целиком (~80 публикаций). Описание загружается из публичного API careers.avito.ru;
+    # дата публикации и тип занятости там не заданы. Числовые vacancies[].id сохраняют
+    # идентичность старых объявлений; UUID используется только в новом URL.
     # Флаг стажировки сейчас ни у одной вакансии не стоит (программы на start.avito.ru закрыты).
     directions:
       - prodazhi
@@ -254,20 +256,19 @@ sources:
       - hr
       - pr
       - razvitie-biznesa
-      - finansy-zakupki-i-audit
+      - finansy-i-zakupki
       - ux-issledovaniya
-      - ux-redaktsiya
+      - ux-redaktura
       - informatsionnaya-bezopasnost
       - strategiya-i-m-a
       - tekhpodderzhka
-      - yurisprudentsiya-i-gr
+      - yurisprudentsiya-gr
       - avtomatizatsiya-biznes-protsessov-1c
       - administrativnaya-rabota
       - dizayn
       - klientskiy-servis
       - logistika
-      - upravlenie-biznes-protsessami
-    # sections: slug направления -> название раздела на /vacancies/ (его счётчик сверяется с числом
+    # sections: slug направления -> название раздела на /publications/ (его счётчик сверяется с числом
     # найденных вакансий; у пустых направлений раздела на главной нет).
     sections:
       prodazhi: Продажи
@@ -279,13 +280,18 @@ sources:
       hr: HR
       pr: PR
       razvitie-biznesa: Развитие бизнеса
-      finansy-zakupki-i-audit: Финансы, закупки и аудит
+      finansy-i-zakupki: Финансы и закупки
       ux-issledovaniya: UX-исследования
-      ux-redaktsiya: UX-редакция
+      ux-redaktura: UX-редактура
       informatsionnaya-bezopasnost: Информационная безопасность
       strategiya-i-m-a: Стратегия и M&A
       tekhpodderzhka: Техподдержка
-      yurisprudentsiya-i-gr: Юриспруденция и GR
+      yurisprudentsiya-gr: Юриспруденция & GR
+      avtomatizatsiya-biznes-protsessov-1c: Автоматизация бизнес-процессов 1C
+      administrativnaya-rabota: Административная работа
+      dizayn: Дизайн
+      klientskiy-servis: Клиентский сервис
+      logistika: Логистика
     # require_level_keyword: без слова уровня в названии, стажировки и нулевого опыта вакансия
     # отсеивается (опыт у Авито виден только в свободном тексте, иначе шли бы все мид/сеньор).
     require_level_keyword: true
@@ -294,7 +300,7 @@ sources:
       - data-science
       - razrabotka
       - upravlenie-produktom
-      - finansy-zakupki-i-audit
+      - finansy-i-zakupki
   telegram:
     enabled: true
     # публичное превью каналов https://t.me/s/<канал> (без токенов): посты за последние
