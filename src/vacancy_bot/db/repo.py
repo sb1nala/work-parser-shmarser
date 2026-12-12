@@ -90,12 +90,19 @@ async def set_status(s: AsyncSession, vacancy_id: int, status: VacancyStatus) ->
     return True
 
 
-async def unnotified(s: AsyncSession) -> list[VacancyRow]:
-    res = await s.execute(
+async def unnotified(s: AsyncSession, source: str | None = None) -> list[VacancyRow]:
+    query = (
         select(VacancyRow)
         .where(VacancyRow.accepted, VacancyRow.is_open, VacancyRow.notified_at.is_(None))
         .order_by(VacancyRow.first_seen_at, VacancyRow.id)
     )
+    if source is not None:
+        query = query.where(exists().where(
+            PostingRow.vacancy_id == VacancyRow.id,
+            PostingRow.source == source,
+            PostingRow.is_open,
+        ))
+    res = await s.execute(query)
     return list(res.scalars())
 
 

@@ -131,6 +131,115 @@ async def test_cycle_returns_success_even_when_notification_stays_pending(sm, cf
         assert len(await repo.unnotified(s)) == 1
 
 
+@pytest.fixture
+def fast_notifier(monkeypatch):
+    async def no_sleep(seconds):
+        pass
+    monkeypatch.setattr("vacancy_bot.bot.notifier.asyncio.sleep", no_sleep)
+
+
+async def test_ready_card_is_sent_and_committed_before_later_source_finishes(sm, cfg, fast_notifier):
+    import asyncio
+    from sqlalchemy import select
+    from vacancy_bot.db.tables import VacancyRow
+
+    await mark_initialized(sm, "first", "slow")
+    bot = FakeBot()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class Slow:
+        name = "slow"
+        async def fetch(self):
+            entered.set()
+            await release.wait()
+            return []
+
+    task = asyncio.create_task(run_cycle(bot, sm, [FakeSource("first", [posting()]), Slow()], cfg, 42, lambda: NOW))
+    await asyncio.wait_for(entered.wait(), 3)
+    try:
+        assert any("Стажёр-аналитик данных" in text for _, text in bot.sent)
+        async with sm() as s:
+            v = (await s.execute(select(VacancyRow))).scalar_one()
+            assert v.notified_at == NOW
+    finally:
+        release.set()
+        await task
+
+
+async def test_early_batch_does_not_send_stale_later_source_or_orphan_queue(sm, cfg, fast_notifier):
+    from vacancy_bot.pipeline import process_postings
+
+    await mark_initialized(sm, "first", "later", "disconnected")
+    async with sm() as s:
+        await process_postings(s, "later", [replace(posting(), title="Стажер аналитик данных stale")], cfg, NOW)
+        await process_postings(s, "disconnected", [replace(posting(), company="Orphan", title="Стажер аналитик данных orphan")], cfg, NOW)
+        await s.commit()
+    bot = FakeBot()
+    seen_before_later = []
+
+    class Later:
+        name = "later"
+        async def fetch(self):
+            seen_before_later.extend(text for _, text in bot.sent)
+            return []  # closes stale before any global fallback
+
+    await run_cycle(bot, sm, [FakeSource("first", [replace(posting(), company="FastCo")]), Later()], cfg, 42, lambda: NOW)
+    early = "\n".join(seen_before_later)
+    assert "FastCo" in early and "stale" not in early and "orphan" not in early
+    texts = "\n".join(text for _, text in bot.sent)
+    assert "stale" not in texts and "orphan" in texts
+
+
+async def test_merged_sources_and_final_pass_do_not_resend_card(sm, cfg, fast_notifier):
+    await mark_initialized(sm, "first", "second")
+    bot = FakeBot()
+    await run_cycle(bot, sm, [FakeSource("first", [posting()]), FakeSource("second", [posting()])], cfg, 42, lambda: NOW)
+    assert len(bot.sent) == 1
+
+
+async def test_quiet_sources_still_only_send_summaries(sm, cfg, fast_notifier):
+    bot = FakeBot()
+    await run_cycle(bot, sm, [FakeSource("first", [posting()]), FakeSource("second", [replace(posting(), company="Other")])], cfg, 42, lambda: NOW)
+    assert len(bot.sent) == 2 and all("Посмотреть: /backlog" in text for _, text in bot.sent)
+
+
+async def test_failed_delivery_does_not_repeat_per_source_or_prevent_collection(sm, cfg, fast_notifier):
+    from sqlalchemy import select
+    from vacancy_bot.db.tables import SourceRunRow
+
+    class Down(FakeBot):
+        attempts = 0
+        async def send_message(self, *args, **kwargs):
+            self.attempts += 1
+            raise RuntimeError("delivery unavailable")
+
+    await mark_initialized(sm, "first", "second")
+    sources = [FakeSource("first", [posting()]), FakeSource("second", [replace(posting(), company="Other")])]
+    down = Down()
+    results = await run_cycle(down, sm, sources, cfg, 42, lambda: NOW)
+    assert down.attempts == 1 and all(r.ok for r in results)
+    async with sm() as s:
+        assert len(await repo.unnotified(s)) == 2
+        assert len((await s.execute(select(SourceRunRow))).scalars().all()) == 2
+    up = FakeBot()
+    await run_cycle(up, sm, sources, cfg, 42, lambda: NOW)
+    assert len(up.sent) == 2
+    async with sm() as s:
+        assert await repo.unnotified(s) == []
+
+
+async def test_empty_cycle_still_drains_global_queue(sm, cfg, fast_notifier):
+    from vacancy_bot.pipeline import process_postings
+
+    await mark_initialized(sm, "disconnected")
+    async with sm() as s:
+        await process_postings(s, "disconnected", [posting()], cfg, NOW)
+        await s.commit()
+    bot = FakeBot()
+    assert await run_cycle(bot, sm, [], cfg, 42, lambda: NOW) == []
+    assert len(bot.sent) == 1
+
+
 @pytest.mark.parametrize("telegram_enabled", [False, True])
 async def test_main_shares_one_coordinator_between_scheduler_and_commands(sm, cfg, monkeypatch, telegram_enabled):
     import asyncio

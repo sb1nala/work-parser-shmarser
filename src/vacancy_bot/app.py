@@ -44,6 +44,7 @@ async def run_cycle(
     now: Callable[[], datetime],
 ) -> list[RunResult]:
     results: list[RunResult] = []
+    delivery_enabled = True
     for src in sources:
         started = now()
         try:
@@ -72,11 +73,24 @@ async def run_cycle(
                     await s.rollback()
         except Exception:
             log.exception("post-processing of source %s failed", src.name)
-    try:
-        await send_unnotified(bot, sm, owner_id, now)
-    except Exception:
-        log.exception("sending vacancies failed")
+        if result.ok and delivery_enabled:
+            delivery_enabled = await _deliver_pending(bot, sm, owner_id, now, source=src.name)
+    if delivery_enabled:
+        await _deliver_pending(bot, sm, owner_id, now)
     return results
+
+
+async def _deliver_pending(
+    bot: Bot, sm: async_sessionmaker, owner_id: int,
+    now: Callable[[], datetime], *, source: str | None = None,
+) -> bool:
+    try:
+        sent = await send_unnotified(bot, sm, owner_id, now, source=source, raise_on_error=True)
+    except Exception:
+        log.exception("sending vacancies failed; postponing remaining deliveries until the next cycle")
+        return False
+    log.info("notification batch after %s: sent %d", source or "cycle", sent)
+    return True
 
 
 def _utcnow() -> datetime:
