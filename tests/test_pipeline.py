@@ -194,6 +194,197 @@ async def test_rejected_posting_stored_with_reason(session, cfg):
     assert v.accepted is False and v.reject_reason == "seniority"
 
 
+def legacy_relevance(cfg):
+    return replace(cfg, criteria=replace(
+        cfg.criteria, data_role_keywords=(), ambiguous_role_patterns=(),
+        excluded_role_patterns=("1с", "бизнес-аналитик"),
+    ))
+
+
+async def test_known_posting_refiltered_without_resetting_owner_history(session, cfg):
+    p = mk(title="Стажер финансовый аналитик / бухгалтер")
+    await process_postings(session, "hh", [p], legacy_relevance(cfg), T0)
+    (v,) = await all_vacancies(session)
+    v.status = "interesting"
+    await session.flush()
+    await process_postings(session, "hh", [p], cfg, hours(1))
+    await session.refresh(v)
+    assert not v.accepted and v.reject_reason == "excluded_role"
+    assert v.status == "interesting" and v.notified_at == T0
+    assert v.first_seen_at == T0 and v.is_open and not v.reopened
+    assert await repo.unnotified(session) == []
+
+
+async def test_known_rejected_posting_can_become_relevant(session, cfg):
+    p = mk(title="Аналитик маркетплейсов")
+    await process_postings(session, "hh", [p], cfg, T0)
+    (v,) = await all_vacancies(session)
+    assert not v.accepted
+    p = replace(p, description="SQL для анализа данных", raw={"updated": True})
+    await process_postings(session, "hh", [p], cfg, hours(1))
+    await session.refresh(v)
+    assert v.accepted and v.reject_reason is None
+    assert [row.id for row in await repo.unnotified(session)] == [v.id]
+    posting = await repo.find_posting(session, "hh", "1")
+    assert posting.raw == {"updated": True}
+
+
+async def test_known_posting_refreshes_uncertainty_without_resending(session, cfg):
+    p = mk(title="Стажер-аналитик")
+    await process_postings(session, "hh", [p], cfg, T0)
+    (v,) = await all_vacancies(session)
+    assert "relevance_unknown" in v.flags
+    await process_postings(session, "hh", [replace(p, description="SQL для анализа данных")], cfg, hours(1))
+    await session.refresh(v)
+    assert "relevance_unknown" not in v.flags
+    assert v.notified_at == T0 and await repo.unnotified(session) == []
+
+
+async def test_changed_verdict_detaches_from_merged_vacancy(session, cfg):
+    p = mk(title="Аналитик маркетплейсов")
+    old = legacy_relevance(cfg)
+    await process_postings(session, "hh", [p], old, T0)
+    await process_postings(session, "tbank", [replace(p, source="tbank", external_id="t1")], old, T0)
+    (original,) = await all_vacancies(session)
+    original.status = "applied"
+    await session.flush()
+    await process_postings(session, "hh", [p], cfg, hours(1))
+    await session.refresh(original)
+    hh = await repo.find_posting(session, "hh", "1")
+    other = await repo.find_posting(session, "tbank", "t1")
+    assert original.accepted and original.is_open and other.vacancy_id == original.id
+    assert hh.vacancy_id != original.id and hh.is_open
+    detached = await repo.get_vacancy(session, hh.vacancy_id)
+    assert not detached.accepted and detached.reject_reason == "not_relevant"
+    assert detached.status == "applied" and detached.notified_at == T0
+    assert detached.first_seen_at == T0 and not detached.reopened
+    assert await repo.unnotified(session) == []
+
+
+async def test_revived_posting_also_uses_current_relevance_rules(session, cfg):
+    p = mk(title="Стажер финансовый аналитик / бухгалтер")
+    old = legacy_relevance(cfg)
+    await process_postings(session, "hh", [p], old, T0)
+    await process_postings(session, "hh", [], old, hours(1))
+    await process_postings(session, "hh", [p], cfg, hours(2))
+    (v,) = await all_vacancies(session)
+    assert v.is_open and not v.accepted and v.notified_at == T0
+    assert not v.reopened and await repo.unnotified(session) == []
+
+
+async def test_refilter_can_split_a_previously_detached_merged_vacancy(session, cfg):
+    p = mk(title="Аналитик маркетплейсов")
+    old = legacy_relevance(cfg)
+    await process_postings(session, "hh", [p], old, T0)
+    await process_postings(session, "tbank", [replace(p, source="tbank", external_id="t1")], old, T0)
+    await process_postings(session, "hh", [p], cfg, hours(1))
+    hh = await repo.find_posting(session, "hh", "1")
+    detached = await repo.get_vacancy(session, hh.vacancy_id)
+    # A same-verdict posting from another source can join a previously split vacancy.
+    session.add(PostingRow(
+        vacancy_id=detached.id, source="sber", external_id="s1", url="https://sber.test/1",
+        raw={}, is_open=True, first_seen_at=T0, last_seen_at=T0,
+    ))
+    tbank = await repo.find_posting(session, "tbank", "t1")
+    # Prevent rejoining that vacancy: another hh posting already belongs to it.
+    session.add(PostingRow(
+        vacancy_id=tbank.vacancy_id, source="hh", external_id="h2", url="https://hh.ru/2",
+        raw={}, is_open=True, first_seen_at=T0, last_seen_at=T0,
+    ))
+    await session.flush()
+    await process_postings(session, "hh", [
+        replace(p, description="SQL для анализа данных"),
+        replace(p, external_id="h2", description="SQL для анализа данных"),
+    ], cfg, hours(2))
+    await session.refresh(hh)
+    changed = await repo.get_vacancy(session, hh.vacancy_id)
+    assert changed.id != detached.id and changed.accepted
+    assert not detached.accepted and detached.is_open
+    assert changed.notified_at == T0 and changed.first_seen_at == T0
+    assert await repo.unnotified(session) == []
+
+
+async def test_converging_decisions_rejoin_without_duplicate_notification(session, cfg):
+    p = mk(title="Аналитик маркетплейсов")
+    other = replace(p, source="tbank", external_id="t1")
+    await process_postings(session, "hh", [p], cfg, T0)
+    await process_postings(session, "tbank", [other], cfg, T0)
+    assert len(await all_vacancies(session)) == 1  # both rejected
+    await process_postings(session, "hh", [replace(p, description="SQL для анализа данных")], cfg, hours(1))
+    (first,) = await repo.unnotified(session)
+    await repo.mark_notified(session, first.id, hours(1))
+    await process_postings(session, "tbank", [replace(other, description="SQL для анализа данных")], cfg, hours(2))
+    assert await repo.unnotified(session) == []
+    hh = await repo.find_posting(session, "hh", "1")
+    tbank = await repo.find_posting(session, "tbank", "t1")
+    assert hh.vacancy_id == tbank.vacancy_id
+
+
+async def test_merged_posting_refreshes_flags_and_display(session, cfg):
+    p = mk(title="Стажер-аналитик", url="https://hh.ru/1")
+    old = legacy_relevance(cfg)
+    other = replace(p, source="tbank", external_id="t1", url="https://tbank.test/1")
+    await process_postings(session, "hh", [p], old, T0)
+    await process_postings(session, "tbank", [other], old, T0)
+    await process_postings(session, "hh", [p], cfg, hours(1))
+    (v,) = await all_vacancies(session)
+    assert "relevance_unknown" in v.flags
+    await process_postings(session, "tbank", [replace(other, description="SQL для анализа данных")], cfg, hours(2))
+    await session.refresh(v)
+    assert "relevance_unknown" not in v.flags
+    assert v.url == other.url and v.notified_at == T0
+
+
+async def test_split_repairs_remaining_vacancy_link(session, cfg):
+    p = mk(title="Аналитик маркетплейсов", url="https://hh.ru/1")
+    other = replace(p, source="tbank", external_id="t1", url="https://tbank.test/1")
+    old = legacy_relevance(cfg)
+    await process_postings(session, "hh", [p], old, T0)
+    await process_postings(session, "tbank", [other], old, T0)
+    (original,) = await all_vacancies(session)
+    await process_postings(session, "hh", [p], cfg, hours(1))
+    await session.refresh(original)
+    assert original.accepted and original.url == other.url
+
+
+async def test_refilter_preserves_conflicting_manual_choices_without_resending(session, cfg):
+    p = mk(title="Аналитик маркетплейсов")
+    other = replace(p, source="tbank", external_id="t1")
+    await process_postings(session, "hh", [p], cfg, T0)
+    await process_postings(session, "tbank", [other], cfg, T0)
+    (original,) = await all_vacancies(session)
+    await process_postings(session, "hh", [replace(p, description="SQL для анализа данных")], cfg, hours(1))
+    (first,) = await repo.unnotified(session)
+    first.status = "applied"
+    original.status = "hidden"
+    await repo.mark_notified(session, first.id, hours(1))
+    await process_postings(session, "tbank", [replace(other, description="SQL для анализа данных")], cfg, hours(2))
+    await session.refresh(original)
+    assert first.status == "applied" and original.status == "hidden"
+    assert original.accepted and original.notified_at == hours(1)
+    assert await repo.unnotified(session) == []
+
+
+@pytest.mark.parametrize("converge", [False, True])
+async def test_new_source_joins_notified_split_survivor(session, cfg, converge):
+    p = mk(title="Аналитик маркетплейсов")
+    other = replace(p, source="tbank", external_id="t1")
+    await process_postings(session, "hh", [p], cfg, T0)
+    await process_postings(session, "tbank", [other], cfg, T0)
+    await process_postings(session, "sber", [], cfg, T0)
+    accepted = replace(p, description="SQL для анализа данных")
+    await process_postings(session, "hh", [accepted], cfg, hours(1))
+    (first,) = await repo.unnotified(session)
+    await repo.mark_notified(session, first.id, hours(1))
+    if converge:
+        await process_postings(session, "tbank", [replace(other, description=accepted.description)], cfg, hours(2))
+    await process_postings(session, "sber", [replace(accepted, source="sber", external_id="s1")], cfg, hours(3))
+    assert await repo.unnotified(session) == []
+    hh = await repo.find_posting(session, "hh", "1")
+    sber = await repo.find_posting(session, "sber", "s1")
+    assert hh.vacancy_id == sber.vacancy_id
+
+
 # --- merging rules: same source never merges, verdicts must agree ---------------
 
 

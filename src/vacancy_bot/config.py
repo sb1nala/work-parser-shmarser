@@ -25,6 +25,10 @@ class Criteria:
     max_experience_years: int
     office_cities: tuple[str, ...]
     allowed_employment: frozenset[Employment]
+    data_role_keywords: tuple[str, ...] = ()
+    ambiguous_role_patterns: tuple[str, ...] = ()
+    analytical_skills: tuple[str, ...] = ()
+    analytical_tasks: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -49,6 +53,10 @@ def load_config(path: Path) -> AppConfig:
         max_experience_years=int(c["max_experience_years"]),
         office_cities=_norm_tuple(c["office_cities"]),
         allowed_employment=frozenset(Employment(e) for e in c["allowed_employment"]),
+        data_role_keywords=_norm_tuple(c.get("data_role_keywords", [])),
+        ambiguous_role_patterns=_norm_tuple(c.get("ambiguous_role_patterns", [])),
+        analytical_skills=_norm_tuple(c.get("analytical_skills", [])),
+        analytical_tasks=_norm_tuple(c.get("analytical_tasks", [])),
     )
     return AppConfig(
         criteria=criteria,

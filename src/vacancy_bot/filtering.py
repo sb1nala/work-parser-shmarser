@@ -1,5 +1,8 @@
 import re
 from functools import lru_cache
+from html import unescape
+
+from bs4 import BeautifulSoup
 
 from vacancy_bot.config import Criteria, normalize
 from vacancy_bot.domain import Decision, Employment, Posting, WorkFormat
@@ -30,7 +33,24 @@ def evaluate(posting: Posting, criteria: Criteria) -> Decision:
         return _reject("seniority")
     if _has_any(t, criteria.excluded_role_patterns):
         return _reject("excluded_role")
-    if not _has_any(t, criteria.direction_keywords):
+    # A description is evidence only when it contains both an analytical task
+    # and a skill. Excluded titles above cannot be rescued by incidental SQL.
+    description_relevant = False
+    data_title = False
+    if criteria.data_role_keywords:
+        text = posting.description
+        if "<" in text:
+            text = BeautifulSoup(text, "html.parser").get_text(" ")
+        description = normalize(unescape(text))
+        data_title = _has_any(t, criteria.data_role_keywords)
+        description_relevant = (
+            _has_any(description, criteria.analytical_skills)
+            and _has_any(description, criteria.analytical_tasks)
+        )
+    confirmed = data_title or description_relevant
+    if not (_has_any(t, criteria.direction_keywords) or confirmed):
+        return _reject("not_relevant")
+    if _has_any(t, criteria.ambiguous_role_patterns) and not confirmed:
         return _reject("not_relevant")
     if posting.require_level_keyword and not (
         _has_any(t, criteria.level_keywords)
@@ -44,6 +64,8 @@ def evaluate(posting: Posting, criteria: Criteria) -> Decision:
         return _reject("experience")
 
     flags: list[str] = []
+    if criteria.data_role_keywords and not confirmed:
+        flags.append("relevance_unknown")
     formats = posting.work_formats
     if WorkFormat.REMOTE in formats:
         pass

@@ -36,6 +36,10 @@ def test_format_vacancy_unknown_city():
     assert "город не указан" in format_vacancy(make(cities=[], flags=["city_unknown"]))
 
 
+def test_format_vacancy_warns_about_uncertain_relevance():
+    assert "⚠️ направление требует проверки" in format_vacancy(make(flags=["relevance_unknown"]))
+
+
 def test_format_vacancy_escapes_html():
     t = format_vacancy(make(title="<script>", company="A&B"))
     assert "<script>" not in t

@@ -10,6 +10,7 @@ FLAG_TEXT = {
     "format_unknown": "⚠️ формат не указан",
     "experience_unknown": "⚠️ опыт не указан",
     "employment_unknown": "⚠️ занятость не указана",
+    "relevance_unknown": "⚠️ направление требует проверки",
 }
 
 FORMAT_TEXT = {"remote": "удалёнка", "hybrid": "гибрид", "office": "офис"}

@@ -29,6 +29,66 @@ criteria:
     - system analyst
     - аналитик продаж
     - маркетолог-аналитик
+    - бухгалтер
+    - бухгалтерия
+    - accountant
+  # Профильное название принимается даже без описания. Общее «аналитик» без
+  # подтверждения остаётся с предупреждением; спорное направление требует
+  # профильного названия или сочетания навыка И задачи из описания.
+  data_role_keywords:
+    - аналитик данных
+    - аналитика данных
+    - data analyst
+    - data analytics
+    - data scientist
+    - data science
+    - machine learning
+    - машинное обучение
+    - ml
+    - nlp
+    - computer vision
+    - bi
+    - ds
+    - продуктовый аналитик
+    - продуктовая аналитика
+    - product analyst
+    - риск-аналитик
+    - risk analyst
+  ambiguous_role_patterns:
+    - финансовый аналитик
+    - financial analyst
+    - hr
+    - hr-аналитик
+    - кадровый аналитик
+    - маркетплейс
+    - маркетплейсов
+    - маркетплейсы
+    - marketplace
+    - marketplaces
+    - менеджер-аналитик
+    - менеджер аналитик
+  analytical_skills: [sql, python, pandas, numpy, scipy, sklearn, scikit-learn, pytorch, tensorflow, r, power bi, tableau, clickhouse, postgresql, excel]
+  analytical_tasks:
+    - анализ данных
+    - анализа данных
+    - анализировать данные
+    - статистический анализ
+    - статистического анализа
+    - машинное обучение
+    - машинного обучения
+    - a/b
+    - a/b-тестирование
+    - ab-тестирование
+    - прогнозирование
+    - прогнозирования
+    - визуализация данных
+    - визуализации данных
+    - data analysis
+    - data visualization
+    - дашборды
+    - дашбордов
+    - dashboard
+    - dashboards
   max_experience_years: 0
   office_cities: [Москва, Тверь]
   allowed_employment: [full, part, internship, project]
