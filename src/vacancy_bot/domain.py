@@ -47,4 +47,4 @@ class Posting:
 class Decision:
     accepted: bool
     reason: str | None  # код отсева: seniority | excluded_role | not_relevant | no_level_keyword | experience | location | employment
-    flags: tuple[str, ...]  # city_unknown | format_unknown | experience_unknown | employment_unknown
+    flags: tuple[str, ...]  # city_unknown | format_unknown | experience_unknown | employment_unknown | relevance_unknown

@@ -3,7 +3,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from vacancy_bot.config import AppConfig
@@ -129,17 +129,25 @@ async def _ingest(
             assert vacancy is not None
         else:
             vacancy = await _revive_posting(s, row, p, source, cfg, now)
+        vacancy = await _refresh_decision(s, row, vacancy, p, cfg, now)
+        row.raw = p.raw
+        row.url = p.url
         vacancy.last_seen_at = now
         await s.flush()
         return vacancy
 
     base = dedup_key(p.company, p.title, cfg.company_aliases)
     decision = evaluate(p, cfg.criteria)
-    vacancy = await repo.find_open_vacancy(s, base)
-    if vacancy is not None and await _can_join(s, vacancy, source, decision.accepted):
+    vacancy = None
+    for candidate in await _matching_vacancies(s, base, decision.accepted):
+        if await _can_join(s, candidate, source, decision.accepted):
+            vacancy = candidate
+            break
+    if vacancy is not None:
         vacancy.last_seen_at = now
     else:
-        key = base if vacancy is None else _own_key(base, source, p)
+        occupied = await repo.find_open_vacancy(s, base)
+        key = base if occupied is None else _own_key(base, source, p)
         closed_at = await repo.last_closed_seen_at(s, key)
         vacancy = _new_vacancy(p, key, decision, now)
         vacancy.reopened = _new_season(closed_at, cfg, now)
@@ -159,6 +167,93 @@ async def _ingest(
     )
     await s.flush()
     return vacancy
+
+
+async def _matching_vacancies(
+    s: AsyncSession, base: str, accepted: bool,
+) -> list[VacancyRow]:
+    """Include split survivors, which may hold the only notification history."""
+    rows = await s.execute(
+        select(VacancyRow).where(
+            VacancyRow.is_open,
+            VacancyRow.accepted == accepted,
+            or_(VacancyRow.dedup_key == base,
+                VacancyRow.dedup_key.startswith(base + "#", autoescape=True)),
+        ).order_by(VacancyRow.id)
+    )
+    return list(rows.scalars())
+
+
+async def _refresh_decision(
+    s: AsyncSession, row: PostingRow, vacancy: VacancyRow,
+    p: Posting, cfg: AppConfig, now: datetime,
+) -> VacancyRow:
+    """Apply current rules without overwriting a merged source's decision/history."""
+    decision = evaluate(p, cfg.criteria)
+    other = await s.scalar(
+        select(PostingRow).where(
+            PostingRow.vacancy_id == vacancy.id,
+            PostingRow.is_open,
+            PostingRow.id != row.id,
+        ).limit(1)
+    )
+    if decision.accepted != vacancy.accepted:
+        base = dedup_key(p.company, p.title, cfg.company_aliases)
+        for target in await _matching_vacancies(s, base, decision.accepted):
+            if target.id == vacancy.id:
+                continue
+            if not await _can_join(s, target, row.source, decision.accepted):
+                continue
+            # Distinct manual choices must remain available to the owner.
+            if (vacancy.status != target.status
+                    and str(VacancyStatus.NEW) not in {vacancy.status, target.status}):
+                if vacancy.notified_at is None:
+                    vacancy.notified_at = target.notified_at
+                continue
+            target.first_seen_at = min(target.first_seen_at, vacancy.first_seen_at)
+            target.notified_at = target.notified_at or vacancy.notified_at
+            if target.status == str(VacancyStatus.NEW):
+                target.status = vacancy.status
+            target.reopened = target.reopened or vacancy.reopened
+            row.vacancy_id = target.id
+            if other is not None:
+                vacancy.url = other.url
+            _refresh_display(target, p, decision)
+            return target
+    if other is None or decision.accepted == vacancy.accepted:
+        _refresh_display(vacancy, p, decision)
+    elif decision.accepted != vacancy.accepted:
+        base = dedup_key(p.company, p.title, cfg.company_aliases)
+        key = _own_key(base, row.source, p)
+        # A previous split may itself have acquired a cross-source posting.
+        # Find a free key rather than violating the partial unique index.
+        while await repo.find_open_vacancy(s, key) is not None:
+            key += "#refilter"
+        detached = _new_vacancy(p, key, decision, now)
+        detached.first_seen_at = vacancy.first_seen_at
+        detached.notified_at = vacancy.notified_at
+        detached.status = vacancy.status
+        detached.reopened = vacancy.reopened
+        s.add(detached)
+        await s.flush()
+        row.vacancy_id = detached.id
+        vacancy.url = other.url
+        return detached
+    return vacancy
+
+
+def _refresh_display(vacancy: VacancyRow, p: Posting, decision: Decision) -> None:
+    """Use one current posting consistently for the displayed fields and warnings."""
+    vacancy.company = p.company
+    vacancy.title = p.title
+    vacancy.url = p.url
+    vacancy.cities = list(p.cities)
+    vacancy.work_formats = [str(w) for w in p.work_formats]
+    vacancy.employment = str(p.employment) if p.employment is not None else None
+    vacancy.experience_years_min = p.experience_years_min
+    vacancy.accepted = decision.accepted
+    vacancy.reject_reason = decision.reason
+    vacancy.flags = list(decision.flags)
 
 
 async def process_postings(

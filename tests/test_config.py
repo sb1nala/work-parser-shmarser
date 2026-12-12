@@ -1,7 +1,10 @@
 from pathlib import Path
 
+import yaml
+
 from vacancy_bot.config import load_config
-from vacancy_bot.domain import Employment
+from vacancy_bot.domain import Employment, Posting, WorkFormat
+from vacancy_bot.filtering import evaluate
 
 
 def test_load_shipped_config():
@@ -25,6 +28,24 @@ def test_shipped_hh_queries_are_narrowed():
         assert q.get("area") == [1, 1783] or q.get("work_format") == "REMOTE"
         assert q["order_by"] == "publication_time"
     assert {q.get("work_format") for q in queries} == {None, "REMOTE"}
+
+
+def test_old_config_keeps_previous_relevance_behavior(tmp_path):
+    data = yaml.safe_load(Path("config/config.yaml").read_text(encoding="utf-8"))
+    for key in ("data_role_keywords", "ambiguous_role_patterns", "analytical_skills", "analytical_tasks"):
+        data["criteria"].pop(key, None)
+    path = tmp_path / "old.yaml"
+    path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
+    criteria = load_config(path).criteria
+    assert criteria.data_role_keywords == ()
+    p = Posting(
+        source="hh", external_id="1", url="https://hh.ru/vacancy/1", company="Co",
+        title="Аналитик маркетплейсов", cities=("Москва",),
+        work_formats=frozenset({WorkFormat.REMOTE}), employment=Employment.FULL,
+        experience_years_min=0, description="", published_at=None, raw={},
+    )
+    decision = evaluate(p, criteria)
+    assert decision.accepted and "relevance_unknown" not in decision.flags
 
 
 def test_reopen_window(tmp_path):
