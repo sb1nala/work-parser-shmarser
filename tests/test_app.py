@@ -107,6 +107,94 @@ async def test_run_cycle_survives_pipeline_bug(sm, cfg, monkeypatch):
     assert any("Стажёр-аналитик данных" in t for t in texts)
 
 
+async def test_cycle_returns_source_result_and_records_processing_crash(sm, cfg, monkeypatch):
+    from sqlalchemy import select
+    import vacancy_bot.app as app
+    from vacancy_bot.db.tables import SourceRunRow
+
+    async def crashed(*args):
+        raise ValueError("bad processing")
+
+    monkeypatch.setattr(app, "run_source", crashed)
+    results = await run_cycle(FakeBot(), sm, [FakeSource("hh", [])], cfg, 42, lambda: NOW)
+    assert len(results) == 1 and not results[0].ok
+    async with sm() as s:
+        run = (await s.execute(select(SourceRunRow).where(SourceRunRow.source == "hh"))).scalar_one()
+        assert not run.ok and "bad processing" in run.error
+
+
+async def test_cycle_returns_success_even_when_notification_stays_pending(sm, cfg):
+    await mark_initialized(sm, "hh")
+    results = await run_cycle(FakeBot(fail=True), sm, [FakeSource("hh", [posting()])], cfg, 42, lambda: NOW)
+    assert len(results) == 1 and results[0].ok and results[0].fetched == 1
+    async with sm() as s:
+        assert len(await repo.unnotified(s)) == 1
+
+
+@pytest.mark.parametrize("telegram_enabled", [False, True])
+async def test_main_shares_one_coordinator_between_scheduler_and_commands(sm, cfg, monkeypatch, telegram_enabled):
+    import asyncio
+    from datetime import timedelta
+    from types import SimpleNamespace
+    import vacancy_bot.app as app
+
+    cfg = replace(cfg, sources={**cfg.sources, "telegram": {
+        **cfg.sources["telegram"], "enabled": telegram_enabled,
+    }})
+
+    captured = {}
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def collect(*args):
+        entered.set()
+        await release.wait()
+        return []
+
+    class Scheduler:
+        def add_job(self, callback, *args, **kwargs):
+            captured["scheduled"] = callback
+            return SimpleNamespace(next_run_time=NOW + timedelta(hours=4))
+
+        def start(self):
+            pass
+
+        def shutdown(self, **kwargs):
+            pass
+
+    class Dispatcher:
+        def include_router(self, router):
+            pass
+
+        async def start_polling(self, bot):
+            task = asyncio.create_task(captured["scheduled"]())
+            await asyncio.wait_for(entered.wait(), 2)
+            try:
+                assert await captured["control"].run_manual("hh") is None
+                report = "\n".join(await captured["control"].health_messages())
+                assert "все источники" in report and "07:00 МСК" in report
+                assert "telegram" in report  # configured group has no connected adapters
+            finally:
+                release.set()
+                await task
+
+    def router(sm_, owner, control):
+        captured["control"] = control
+        return object()
+
+    monkeypatch.setattr(app, "get_settings", lambda: SimpleNamespace(
+        database_url="unused", config_path=Path("config/config.yaml"),
+        bot_token="123:abc", owner_id=42,
+    ))
+    monkeypatch.setattr(app, "load_config", lambda _: cfg)
+    monkeypatch.setattr(app, "make_sessionmaker", lambda _: sm)
+    monkeypatch.setattr(app, "build_sources", lambda *args: [FakeSource("hh", [])])
+    monkeypatch.setattr(app, "build_router", router)
+    monkeypatch.setattr(app, "run_cycle", collect)
+    monkeypatch.setattr(app, "Dispatcher", Dispatcher)
+    monkeypatch.setattr(app, "AsyncIOScheduler", Scheduler)
+    await app.main()
+
+
 async def test_run_cycle_sends_quiet_summary(sm, cfg):
     bot = FakeBot()
     await run_cycle(bot, sm, [FakeSource("second", [posting()])], cfg, 42, lambda: NOW)

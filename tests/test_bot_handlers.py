@@ -223,3 +223,87 @@ async def test_router_owner_callback_changes_status(sm, sent):
     assert await _status_of(sm, vid) == "hidden"
     answers = [m for m in sent if isinstance(m, AnswerCallbackQuery)]
     assert answers and answers[0].text == "Готово"
+
+
+def fake_control(result=None):
+    from vacancy_bot.pipeline import RunResult
+
+    return SimpleNamespace(
+        source_names=("hh",),
+        health_messages=AsyncMock(return_value=["<b>health</b>"]),
+        run_manual=AsyncMock(return_value=result or RunResult("hh", True, 116, None, None)),
+        pending_count=AsyncMock(return_value=2),
+    )
+
+
+async def feed_control(sm, sent, uid, text, control):
+    dp = Dispatcher()
+    dp.include_router(build_router(sm, OWNER, control))
+    msg = _message(uid, text)
+    msg = msg.model_copy(update={"entities": [MessageEntity(type="bot_command", offset=0, length=len(text.split()[0]))]})
+    await dp.feed_update(Bot("123:abc"), Update(update_id=77, message=msg))
+
+
+@pytest.mark.parametrize("command", ["/health", "/run hh"])
+async def test_operational_commands_ignore_stranger(sm, sent, command):
+    control = fake_control()
+    await feed_control(sm, sent, STRANGER, command, control)
+    assert sent == []
+    control.health_messages.assert_not_awaited()
+    control.run_manual.assert_not_awaited()
+
+
+async def test_health_command_owner_receives_read_only_report(sm, sent):
+    control = fake_control()
+    await feed_control(sm, sent, OWNER, "/health", control)
+    assert [m.text for m in sent] == ["<b>health</b>"]
+    control.health_messages.assert_awaited_once()
+    control.run_manual.assert_not_awaited()
+
+
+async def test_run_command_reports_fetch_and_remaining_queue(sm, sent):
+    control = fake_control()
+    await feed_control(sm, sent, OWNER, "/run hh", control)
+    assert "116" in sent[-1].text and "Очередь отправки: 2" in sent[-1].text
+    assert "отправлено" not in sent[-1].text.lower()
+    assert control.run_manual.await_args.args[0] == "hh"
+
+
+@pytest.mark.parametrize("text", ["/run", "/run hh extra", "/run unknown", "/run hh; shutdown"])
+async def test_run_command_rejects_bad_arguments(sm, sent, text):
+    control = fake_control()
+    await feed_control(sm, sent, OWNER, text, control)
+    assert sent
+    control.run_manual.assert_not_awaited()
+
+
+async def test_run_command_busy_does_not_acknowledge_start(sm, sent):
+    control = fake_control()
+    control.run_manual.return_value = None
+    await feed_control(sm, sent, OWNER, "/run hh", control)
+    assert len(sent) == 1 and "уже идёт" in sent[0].text
+
+
+async def test_run_failure_escapes_error_and_does_not_claim_success(sm, sent):
+    from vacancy_bot.pipeline import RunResult
+
+    control = fake_control(RunResult("hh", False, 0, "bad <b>& response", None))
+    await feed_control(sm, sent, OWNER, "/run hh", control)
+    assert "не удался" in sent[-1].text and "&lt;b&gt;&amp;" in sent[-1].text
+
+
+async def test_run_unexpected_failure_reports_error_and_returns(sm, sent):
+    control = fake_control()
+    control.run_manual.side_effect = RuntimeError("private details")
+    await feed_control(sm, sent, OWNER, "/run hh", control)
+    assert "не удалось" in sent[-1].text.lower() and "private details" not in sent[-1].text
+
+
+@pytest.mark.parametrize("name", ["tg_DataJobs", "tg_datajobs"])
+async def test_run_resolves_case_without_changing_registered_source_name(sm, sent, name):
+    from vacancy_bot.pipeline import RunResult
+
+    control = fake_control(RunResult("tg_DataJobs", True, 1, None, None))
+    control.source_names = ("tg_DataJobs",)
+    await feed_control(sm, sent, OWNER, f"/run {name}", control)
+    assert control.run_manual.await_args.args[0] == "tg_DataJobs"
